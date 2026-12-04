@@ -270,6 +270,14 @@ def parse_extensions() -> set[str]:
     return {item.strip().lower() for item in raw.split(",") if item.strip()}
 
 
+def parse_ignored_dirs() -> set[str]:
+    return {item.strip().casefold() for item in os.getenv("IGNORE_DIRS", "").split(";") if item.strip()}
+
+
+def is_ignored_directory(path: Path, ignored_dirs: set[str]) -> bool:
+    return any(part.casefold() in ignored_dirs for part in path.resolve().parts)
+
+
 def require_api_key(x_api_key: str | None = Header(default=None), api_key: str | None = Query(default=None)) -> None:
     supplied = x_api_key or api_key
     if not supplied or supplied != get_api_key():
@@ -278,12 +286,20 @@ def require_api_key(x_api_key: str | None = Header(default=None), api_key: str |
 
 def iter_video_paths() -> Iterable[tuple[Path, Path]]:
     extensions = parse_extensions()
+    ignored_dirs = parse_ignored_dirs()
     for source in parse_sources():
-        if not source.exists():
+        if not source.exists() or is_ignored_directory(source, ignored_dirs):
             continue
-        for path in source.rglob("*"):
-            if path.is_file() and path.suffix.lower() in extensions:
-                yield source, path
+        for root, directories, filenames in os.walk(source):
+            root_path = Path(root)
+            directories[:] = [
+                name for name in directories
+                if not is_ignored_directory(root_path / name, ignored_dirs)
+            ]
+            for name in filenames:
+                path = root_path / name
+                if path.suffix.lower() in extensions and path.is_file():
+                    yield source, path
 
 
 def video_id(path: Path) -> str:
@@ -326,7 +342,7 @@ def find_video_path_or_404(video_file_id: str) -> Path:
             path = Path(entry.path_text)
     if path is None:
         path = refresh_video_path_cache().get(video_file_id)
-    if path is None or not path.exists():
+    if path is None or is_ignored_directory(path.parent, parse_ignored_dirs()) or not path.exists():
         raise HTTPException(status_code=404, detail="Video not found")
     return path
 
@@ -488,6 +504,7 @@ def read_library_index_payload() -> tuple[dict[str, LibraryIndexEntry], float]:
         return {}, 0.0
 
     entries: dict[str, LibraryIndexEntry] = {}
+    ignored_dirs = parse_ignored_dirs()
     for item in data.get("videos", []):
         if not isinstance(item, dict):
             continue
@@ -506,7 +523,8 @@ def read_library_index_payload() -> tuple[dict[str, LibraryIndexEntry], float]:
             )
         except (KeyError, TypeError, ValueError):
             continue
-        entries[entry.path_text] = entry
+        if not is_ignored_directory(Path(entry.path_text).parent, ignored_dirs):
+            entries[entry.path_text] = entry
 
     try:
         scanned_at = float(data.get("scanned_at", 0.0))

@@ -64,6 +64,7 @@ API_KEY=replace-with-a-private-value
 HOST=127.0.0.1
 PORT=50050
 SOURCES=C:\Videos\VR180
+IGNORE_DIRS=2d
 EXTENSIONS=.mp4,.mkv,.mov
 CACHE_DIR=cache
 USE_HTTPS=false
@@ -71,6 +72,11 @@ USE_HTTPS=false
 
 `SOURCES` is a semicolon-separated list of folders to index. Use a reachable
 `HOST`, such as `0.0.0.0`, when Android needs to connect over the LAN.
+
+`IGNORE_DIRS` is a semicolon-separated list of directory names (for example,
+`2d;downloads`). Matching is case-insensitive and skips the entire directory
+at any depth, including a source directory itself. Ignored videos are also
+excluded from the saved library index when it loads.
 
 The server is optional. Android and Windows can both play local files without it.
 
