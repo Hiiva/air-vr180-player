@@ -4428,7 +4428,7 @@ public class MainActivity extends AppCompatActivity {
       return 0L;
     }
     try {
-      return java.time.Instant.parse(value).toEpochMilli();
+      return java.time.OffsetDateTime.parse(value).toInstant().toEpochMilli();
     } catch (RuntimeException e) {
       return 0L;
     }
