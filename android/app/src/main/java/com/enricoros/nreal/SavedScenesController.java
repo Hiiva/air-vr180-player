@@ -6,11 +6,13 @@ import android.os.Handler;
 import android.os.Looper;
 import android.text.InputFilter;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import androidx.appcompat.widget.PopupMenu;
 import androidx.recyclerview.widget.LinearLayoutManager;
@@ -38,6 +40,8 @@ final class SavedScenesController implements AutoCloseable {
   interface Host {
     Target currentTarget();
     SavedScene captureScene();
+    SavedScene captureLoopEndingHere();
+    void continueAfterQuickLoop(SavedScene scene);
     void restoreScene(Target target, SavedScene scene, Runnable success, Consumer<String> failure);
   }
 
@@ -64,6 +68,9 @@ final class SavedScenesController implements AutoCloseable {
   private TextView statusText;
   private RecyclerView list;
   private SceneAdapter adapter;
+  private Target pressedTarget;
+  private SavedScene pressedLoop;
+  private int pressedGeneration;
 
   SavedScenesController(Activity activity, MaterialButton entryButton, Host host) {
     this.activity = activity;
@@ -71,7 +78,92 @@ final class SavedScenesController implements AutoCloseable {
     this.host = host;
     store = new SavedSceneStore(activity.getApplicationContext());
     entryButton.setOnClickListener(v -> show());
+    entryButton.setOnTouchListener((v, event) -> {
+      switch (event.getActionMasked()) {
+        case MotionEvent.ACTION_DOWN:
+          pressedTarget = host.currentTarget();
+          pressedLoop = host.captureLoopEndingHere();
+          pressedGeneration = generation;
+          break;
+        case MotionEvent.ACTION_UP:
+        case MotionEvent.ACTION_CANCEL:
+          clearPressedLoop();
+          break;
+        default:
+          break;
+      }
+      return false;
+    });
+    entryButton.setOnLongClickListener(v -> {
+      quickCapture();
+      return true;
+    });
     update();
+  }
+
+  private void clearPressedLoop() {
+    pressedTarget = null;
+    pressedLoop = null;
+  }
+
+  private void quickCapture() {
+    if (closed) return;
+    // Touch holds use the position captured on ACTION_DOWN, not the long-press timeout.
+    Target capturedTarget = pressedTarget != null ? pressedTarget : host.currentTarget();
+    SavedScene scene = pressedTarget != null ? pressedLoop : host.captureLoopEndingHere();
+    boolean changed = pressedTarget != null && pressedGeneration != generation;
+    clearPressedLoop();
+    if (changed || capturedTarget == null || !capturedTarget.samePlayback(host.currentTarget())) {
+      Toast.makeText(activity, "Video changed", Toast.LENGTH_SHORT).show();
+      return;
+    }
+    if (scene == null) {
+      Toast.makeText(activity, "Set A, then hold Scenes after A", Toast.LENGTH_SHORT).show();
+      return;
+    }
+    saveQuickLoop(capturedTarget, scene);
+    host.continueAfterQuickLoop(scene);
+  }
+
+  private void saveQuickLoop(Target capturedTarget, SavedScene scene) {
+    if (closed) return;
+    // Queue even while the list is loading; the immutable range and target survive video changes.
+    worker.execute(() -> {
+      try {
+        SavedScene saved = putQuickLoop(capturedTarget, scene);
+        main.post(() -> {
+          if (closed) return;
+          if (capturedTarget.samePlayback(target)) {
+            scenes.removeIf(existing -> existing.id.equals(saved.id) || existing.sameRange(saved));
+            scenes.add(saved);
+            render();
+          }
+          Toast.makeText(activity, "Loop saved", Toast.LENGTH_SHORT).show();
+        });
+      } catch (Exception e) {
+        main.post(() -> {
+          if (closed) return;
+          Snackbar.make(entryButton, "Could not save loop", Snackbar.LENGTH_LONG)
+              .setAction("Retry", v -> saveQuickLoop(capturedTarget, scene)).show();
+        });
+      }
+    });
+  }
+
+  private SavedScene putQuickLoop(Target capturedTarget, SavedScene scene) throws Exception {
+    try {
+      store.put(capturedTarget, scene);
+      return scene;
+    } catch (Exception error) {
+      // A duplicate or a timed-out response may mean the range is already durable.
+      try {
+        for (SavedScene existing : store.load(capturedTarget)) {
+          if (existing.sameRange(scene)) return existing;
+        }
+      } catch (Exception ignored) {
+      }
+      throw error;
+    }
   }
 
   void update() {

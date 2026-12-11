@@ -622,6 +622,8 @@ public class MainActivity extends AppCompatActivity {
     savedScenes = new SavedScenesController(this, binding.savedScenesButton, new SavedScenesController.Host() {
       @Override public SavedSceneStore.Target currentTarget() { return currentSceneTarget(); }
       @Override public SavedScene captureScene() { return captureSavedScene(); }
+      @Override public SavedScene captureLoopEndingHere() { return captureQuickLoop(); }
+      @Override public void continueAfterQuickLoop(SavedScene scene) { finishQuickLoop(scene); }
       @Override public void restoreScene(SavedSceneStore.Target target, SavedScene scene,
           Runnable success, java.util.function.Consumer<String> failure) {
         restoreSavedScene(target, scene, success, failure);
@@ -2204,6 +2206,24 @@ public class MainActivity extends AppCompatActivity {
       return SavedScene.create(windowsRemoteState.positionMs, windowsRemoteState.loopStartMs, windowsRemoteState.loopEndMs);
     }
     return player == null ? null : SavedScene.create(player.getCurrentPosition(), loopStartMs, loopEndMs);
+  }
+
+  private SavedScene captureQuickLoop() {
+    if (currentSceneTarget() == null || (!windowsRemoteEnabled && player == null)) return null;
+    long start = windowsRemoteEnabled ? windowsRemoteState.loopStartMs : loopStartMs;
+    long end = windowsRemoteEnabled ? windowsRemoteState.positionMs : player.getCurrentPosition();
+    if (start < 0 || end <= start) return null;
+    return SavedScene.create(end, start, end);
+  }
+
+  private void finishQuickLoop(SavedScene scene) {
+    // Never set B on the live player: doing so would enforce the loop boundary and seek to A.
+    if (windowsRemoteEnabled) {
+      if (windowsRemoteState != null && windowsRemoteState.loopStartMs == scene.startMs
+          && windowsRemoteState.loopEndMs != C.TIME_UNSET) clearLoopEnd();
+    } else if (loopStartMs == scene.startMs && loopEndMs != C.TIME_UNSET) {
+      clearLoopEnd();
+    }
   }
 
   @androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
