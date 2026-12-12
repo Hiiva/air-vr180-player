@@ -65,6 +65,7 @@ public final class Vr180Renderer implements android.opengl.GLSurfaceView.Rendere
   public static final int PROJECTION_EQUIRECT_VR180 = 0;
   public static final int PROJECTION_FISHEYE_VR190 = 1;
   public static final int PROJECTION_FISHEYE_VR200 = 2;
+  public static final int PROJECTION_FLAT_STEREO = 3;
   private static final String TAG = "Vr180Renderer";
   private static final String VERTEX_SHADER =
       "attribute vec2 aPosition;\n" +
@@ -95,6 +96,18 @@ public final class Vr180Renderer implements android.opengl.GLSurfaceView.Rendere
           "    eyeUv.x = mix(vScreenUv.x * 2.0, (vScreenUv.x - 0.5) * 2.0, eye);\n" +
           "  }\n" +
           "  vec2 ndc = eyeUv * 2.0 - 1.0;\n" +
+          "  if (uProjectionMode == 3) {\n" +
+          "    float eyeAspect = uTanHalfFov.x / uTanHalfFov.y;\n" +
+          "    float targetAspect = 16.0 / 9.0;\n" +
+          "    vec2 fit = vec2(min(1.0, targetAspect / eyeAspect), min(1.0, eyeAspect / targetAspect));\n" +
+          "    vec2 flatUv = ndc / fit * 0.5 + 0.5;\n" +
+          "    if (any(lessThan(flatUv, vec2(0.0))) || any(greaterThan(flatUv, vec2(1.0)))) {\n" +
+          "      gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0); return;\n" +
+          "    }\n" +
+          "    vec2 sourceUv = vec2(eye * 0.5 + flatUv.x * 0.5, flatUv.y);\n" +
+          "    vec4 transformedUv = uVideoTransform * vec4(sourceUv, 0.0, 1.0);\n" +
+          "    gl_FragColor = texture2D(uTexture, transformedUv.xy); return;\n" +
+          "  }\n" +
           "  vec3 headRay = normalize(vec3(ndc.x * uTanHalfFov.x, ndc.y * uTanHalfFov.y, -1.0));\n" +
           "  vec3 dir = normalize(uHeadRotation * headRay);\n" +
           "  float lon = atan(dir.x, -dir.z) + uViewOffset.x;\n" +
@@ -245,7 +258,7 @@ public final class Vr180Renderer implements android.opengl.GLSurfaceView.Rendere
 
   public void setProjectionMode(int projectionMode) {
     int nextProjectionMode = projectionMode;
-    if (projectionMode < PROJECTION_EQUIRECT_VR180 || projectionMode > PROJECTION_FISHEYE_VR200) {
+    if (projectionMode < PROJECTION_EQUIRECT_VR180 || projectionMode > PROJECTION_FLAT_STEREO) {
       AppLog.w(TAG, "Invalid projection mode " + projectionMode + "; falling back to VR180");
       nextProjectionMode = PROJECTION_EQUIRECT_VR180;
     }

@@ -178,12 +178,14 @@ public class MainActivity extends AppCompatActivity {
   private static final String[] PROJECTION_MODE_LABELS = {
       "VR180 equirectangular",
       "VR190 fisheye",
-      "VR200 fisheye"
+      "VR200 fisheye",
+      "3D movie (flat)"
   };
   private static final int[] PROJECTION_MODE_VALUES = {
       Vr180Renderer.PROJECTION_EQUIRECT_VR180,
       Vr180Renderer.PROJECTION_FISHEYE_VR190,
-      Vr180Renderer.PROJECTION_FISHEYE_VR200
+      Vr180Renderer.PROJECTION_FISHEYE_VR200,
+      Vr180Renderer.PROJECTION_FLAT_STEREO
   };
   private int activeVideoSurfaceIndex = 0;
   private static final boolean LOG_VERBOSE_STATS = AppLog.isVerboseEnabled(TAG);
@@ -4632,6 +4634,8 @@ public class MainActivity extends AppCompatActivity {
         return "VR190_FISHEYE";
       case Vr180Renderer.PROJECTION_FISHEYE_VR200:
         return "VR200_FISHEYE";
+      case Vr180Renderer.PROJECTION_FLAT_STEREO:
+        return "FLAT_STEREO";
       case Vr180Renderer.PROJECTION_EQUIRECT_VR180:
       default:
         return "VR180_EQUIRECT";
