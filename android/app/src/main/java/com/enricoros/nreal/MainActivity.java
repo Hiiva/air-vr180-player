@@ -2,6 +2,8 @@ package com.enricoros.nreal;
 
 import android.annotation.SuppressLint;
 import android.app.Dialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Bitmap;
@@ -17,6 +19,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PersistableBundle;
 import android.os.SystemClock;
 import android.provider.OpenableColumns;
 import android.text.Editable;
@@ -37,6 +40,7 @@ import android.widget.LinearLayout;
 import android.widget.SeekBar;
 import android.widget.Spinner;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
@@ -4789,6 +4793,22 @@ public class MainActivity extends AppCompatActivity {
       holder.flagButton.setContentDescription(video.flaggedForDeletion ? "Undo deletion flag" : "Flag for deletion");
       holder.flagButton.setOnClickListener(v -> toggleServerDeleteFlag(video));
       holder.itemView.setOnClickListener(v -> playServerVideo(video));
+      holder.itemView.setOnLongClickListener(v -> {
+        new MaterialAlertDialogBuilder(MainActivity.this)
+            .setItems(new String[]{"Copy stream URL"}, (dialog, which) -> {
+              ClipboardManager clipboard = getSystemService(ClipboardManager.class);
+              ClipData clip = ClipData.newPlainText("Stream URL", video.uri.toString());
+              PersistableBundle extras = new PersistableBundle();
+              extras.putBoolean("android.content.extra.IS_SENSITIVE", true);
+              clip.getDescription().setExtras(extras);
+              clipboard.setPrimaryClip(clip);
+              if (Build.VERSION.SDK_INT < 33) {
+                Toast.makeText(MainActivity.this, "Stream URL copied", Toast.LENGTH_SHORT).show();
+              }
+            })
+            .show();
+        return true;
+      });
       loadThumbnail(video, holder.thumbnail);
     }
 
