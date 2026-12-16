@@ -47,6 +47,21 @@ public final class VrPlayerPresentation extends Presentation {
     }
   }
 
+  public void setLoopCache(GpuLoopCache cache) {
+    if (videoSurfaceView != null) videoSurfaceView.setLoopCache(cache);
+    else if (cache != null) cache.discardUnattached();
+  }
+
+  public void setLoopMarker(GpuLoopCache marker) {
+    if (videoSurfaceView != null) videoSurfaceView.setLoopMarker(marker);
+    else if (marker != null) marker.discardUnattached();
+  }
+
+  public void captureLoopMarker(GpuLoopCache marker, androidx.media3.common.Format format,
+      android.media.MediaFormat output) {
+    if (videoSurfaceView != null) videoSurfaceView.captureLoopMarker(marker, format, output);
+  }
+
   public void setHeadRotationMatrix(float[] matrix) {
     if (videoSurfaceView != null) {
       videoSurfaceView.setHeadRotationMatrix(matrix);

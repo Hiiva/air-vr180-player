@@ -68,6 +68,9 @@ import com.enricoros.nreal.driver.ImuDataRaw;
 import com.enricoros.nreal.driver.NrealManager;
 import com.enricoros.nreal.player.HeadTracker;
 import com.enricoros.nreal.player.HevcPlaybackRenderersFactory;
+import com.enricoros.nreal.player.LoopStartBuffer;
+import com.enricoros.nreal.player.GpuLoopCache;
+import com.enricoros.nreal.player.ProgressiveLoopSource;
 import com.enricoros.nreal.player.ProjectionModeGuesser;
 import com.enricoros.nreal.player.RecentVideo;
 import com.enricoros.nreal.player.RecentVideoStore;
@@ -211,7 +214,7 @@ public class MainActivity extends AppCompatActivity {
   private NrealManager nrealManager;
   private ActivityMainBinding binding;
   private ExoPlayer player;
-  private final HevcPlaybackRenderersFactory.Surfaces[] playbackSurfaces = {
+  private volatile HevcPlaybackRenderersFactory.Surfaces[] playbackSurfaces = {
       new HevcPlaybackRenderersFactory.Surfaces(),
       new HevcPlaybackRenderersFactory.Surfaces(),
       new HevcPlaybackRenderersFactory.Surfaces()
@@ -225,6 +228,64 @@ public class MainActivity extends AppCompatActivity {
   private final Surface[] videoSurfaces = new Surface[Vr180Renderer.VIDEO_SURFACE_COUNT];
   private final Surface[] videoSurfaceAttachedSurfaces = new Surface[Vr180Renderer.VIDEO_SURFACE_COUNT];
   private PlayerMessage loopBoundaryMessage;
+  private GpuLoopCache loopMarker;
+  private long markerStartMs = C.TIME_UNSET;
+  private volatile android.media.MediaFormat lastVideoOutputFormat;
+  private LoopStartBuffer pendingLoopBuffer;
+  private LoopStartBuffer activeLoopBuffer;
+  // The original codec stays paused on B while GL and the warm audio
+  // player repeat a complete recording. Clear needs no video seek.
+  private ExoPlayer heldAtB;
+  private int heldSourceMode;
+  private long heldExitMs;
+  private ExoPlayer openingPlayer;
+  private ProgressiveLoopSource openingSource;
+  private HevcPlaybackRenderersFactory.Surfaces openingSurfaces;
+  private int openingSlot;
+  private boolean openingAccelerated;
+  private ProgressiveLoopSource smoothLoopSource;
+  // Still owns the player's virtual timeline after the controls have cleared.
+  private ProgressiveLoopSource continuationSource;
+
+  private boolean hasLoopTimeline() {
+    return smoothLoopSource != null || continuationSource != null;
+  }
+  private Uri smoothLoopUri;
+  private long smoothLoopStartMs = C.TIME_UNSET;
+  private long smoothLoopEndMs = C.TIME_UNSET;
+  private long smoothLoopFullDurationMs;
+  private boolean changingLoopSource;
+  private String smoothLoopStatus = "";
+  private long lastLoopProgressMs;
+  private long lastLoopOutputUs;
+  private final Runnable monitorLoopPlayback = new Runnable() {
+    @Override public void run() {
+      if (!hasLoopTimeline() || player == null) return;
+      if (continuationSource != null && continuationSource.finishedReplay(player.getCurrentPosition())) {
+        if (presentation != null) presentation.setLoopCache(null);
+        // Retire retained A images gradually on GL after the last pass.
+        // Leave any newly selected A alone.
+        if (loopMarker != null && loopMarker.hasExit()) loopMarker.cancelMarker();
+        return;
+      }
+      long now = SystemClock.elapsedRealtime();
+      long outputUs = playbackSurfaces[activeVideoSurfaceIndex / 2].lastLoopSubmittedUs();
+      Format format = player.getVideoFormat();
+      boolean buffering = player.getPlaybackState() == Player.STATE_BUFFERING;
+      if (loopMarker != null && loopMarker.releasedMarker()) discardLoopMarker();
+      if ((!buffering && loopMarker != null && loopMarker.loopingRecording())
+          || !activityStarted || !player.getPlayWhenReady() || outputUs != lastLoopOutputUs
+          || (!buffering && (!player.isPlaying() || format == null || format.frameRate < 5f))) {
+        lastLoopProgressMs = now;
+        lastLoopOutputUs = outputUs;
+      } else if (now - lastLoopProgressMs >= (buffering ? 10000L : 2500L)) {
+        AppLog.w(TAG, "AB playback stopped advancing, restoring ordinary playback");
+        fallBackToExactLoop();
+        return;
+      }
+      uiHandler.postDelayed(this, 500L);
+    }
+  };
   private DisplayManager displayManager;
   private SharedPreferences settingsPreferences;
   private SharedPreferences playbackSpeedPreferences;
@@ -365,9 +426,11 @@ public class MainActivity extends AppCompatActivity {
   private final Player.Listener activePlayerListener = new Player.Listener() {
     @Override
     public void onPlaybackStateChanged(int playbackState) {
+      if (playbackState == Player.STATE_READY && isLoopActive() && !isContinuousLoop())
+        uiHandler.post(MainActivity.this::ensureSmoothLoop);
       AppLog.d(TAG, () -> "Playback state changed: " + playbackStateName(playbackState)
           + ", current=" + currentVideoTitleForLog()
-          + ", positionMs=" + (player == null ? 0L : Math.max(0L, player.getCurrentPosition()))
+          + ", positionMs=" + (player == null ? 0L : Math.max(0L, playbackPositionMs()))
           + ", bufferedAheadMs=" + (player == null ? 0L : Math.max(
               0L, player.getBufferedPosition() - player.getCurrentPosition()))
           + ", durationMs=" + getKnownDuration());
@@ -381,9 +444,22 @@ public class MainActivity extends AppCompatActivity {
 
     @Override
     public void onIsPlayingChanged(boolean isPlaying) {
+      // A can be marked on a paused picture. Start the recording clock
+      // when playback resumes so paused wall time never enters the prefix.
+      if (isPlaying && pendingLoopBuffer != null && loopMarker == null
+          && !isLoopReady() && loopStartMs >= 0 && !loopPaused
+          && Math.abs(playbackPositionMs() - loopStartMs) < 80) {
+        reserveLoopMarker();
+        if (loopMarker != null && presentation != null) {
+          markerStartMs = loopStartMs;
+          presentation.captureLoopMarker(loopMarker, player.getVideoFormat(), lastVideoOutputFormat);
+          LoopStartBuffer pending = pendingLoopBuffer;
+          uiHandler.postDelayed(() -> warmLoopOpening(pending), 370L);
+        }
+      }
       AppLog.d(TAG, () -> "Playback isPlaying=" + isPlaying
           + ", current=" + currentVideoTitleForLog()
-          + ", positionMs=" + (player == null ? 0L : Math.max(0L, player.getCurrentPosition())));
+          + ", positionMs=" + (player == null ? 0L : Math.max(0L, playbackPositionMs())));
       updateWatchTimeTracking();
       updatePlaybackUi();
       updateKeepScreenOn();
@@ -393,6 +469,7 @@ public class MainActivity extends AppCompatActivity {
 
     @Override
     public void onPlayWhenReadyChanged(boolean playWhenReady, int reason) {
+      if (!playWhenReady) interruptOpening();
       AppLog.d(TAG, () -> "Playback request changed: playWhenReady=" + playWhenReady
           + ", reason=" + playWhenReadyReasonName(reason));
       updatePlaybackUi();
@@ -402,6 +479,14 @@ public class MainActivity extends AppCompatActivity {
     @Override
     public void onPlayerError(PlaybackException error) {
       AppLog.e(TAG, "Playback failed: " + error.getErrorCodeName(), error);
+      if (continuationSource != null) {
+        stopSmoothLoop(true);
+        return;
+      }
+      if (smoothLoopSource != null) {
+        fallBackToExactLoop();
+        return;
+      }
       playbackMessage = error.getErrorCodeName();
       updatePlaybackUi();
       updateKeepScreenOn();
@@ -466,6 +551,7 @@ public class MainActivity extends AppCompatActivity {
       }
       updateStatus();
       updateKeepScreenOn();
+      if (isLoopActive()) scheduleLoopBoundaryMessage();
     }
 
     @Override
@@ -475,6 +561,7 @@ public class MainActivity extends AppCompatActivity {
         return;
       }
       AppLog.i(TAG, "Video surface destroyed: index=" + surfaceIndex);
+      discardLoopOpening();
       if (surfaceIndex == activeVideoSurfaceIndex && player != null) {
         player.clearVideoSurface(surface);
       }
@@ -485,6 +572,10 @@ public class MainActivity extends AppCompatActivity {
       videoSurfaces[surfaceIndex] = null;
       playbackSurfaces[Vr180Renderer.surfaceGroupForIndex(surfaceIndex)]
           .set(Vr180Renderer.surfaceLaneForIndex(surfaceIndex), null);
+      if (hasLoopTimeline()
+          && Vr180Renderer.surfaceGroupForIndex(surfaceIndex) == activeVideoSurfaceIndex / 2) {
+        stopSmoothLoop(true);
+      }
       updateStatus();
       updateKeepScreenOn();
     }
@@ -518,6 +609,12 @@ public class MainActivity extends AppCompatActivity {
         return Long.MIN_VALUE;
       }
       return playbackSurfaces[surfaceGroup].peekScheduledTargetTimeNs();
+    }
+
+    @Override
+    public boolean isNextScheduledCaptureOnly(int surfaceGroup) {
+      return surfaceGroup >= 0 && surfaceGroup < playbackSurfaces.length
+          && playbackSurfaces[surfaceGroup].peekScheduledCaptureOnly();
     }
 
     @Override
@@ -642,7 +739,10 @@ public class MainActivity extends AppCompatActivity {
           @Override public boolean available() {
             return !windowsRemoteEnabled && currentVideoFromServer && currentServerVideo != null && currentVideo != null;
           }
-          @Override public void begin() { saveCurrentVideoProgress(); }
+          @Override public void begin() {
+            stopSmoothLoop(true);
+            saveCurrentVideoProgress();
+          }
           @Override public void pick() { openServerLibraryDialog(); }
           @Override public int slot() { return activeVideoSurfaceIndex; }
           @Override public long frameTimeUs() { return lastVideoFrameTimeUs; }
@@ -714,6 +814,7 @@ public class MainActivity extends AppCompatActivity {
     AppLog.i(TAG, "onStop");
     super.onStop();
     activityStarted = false;
+    discardLoopOpening();
     saveCurrentVideoProgress();
     watchTimeTrackingActive = false;
     displayManager.unregisterDisplayListener(displayListener);
@@ -729,13 +830,28 @@ public class MainActivity extends AppCompatActivity {
   }
 
   @Override
+  public void onTrimMemory(int level) {
+    super.onTrimMemory(level);
+    discardLoopOpening();
+    if (isContinuousLoop()
+        && (level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW
+            || level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
+            || level >= android.content.ComponentCallbacks2.TRIM_MEMORY_MODERATE)) {
+      fallBackToExactLoop();
+    }
+  }
+
+  @Override
   protected void onDestroy() {
     AppLog.i(TAG, "onDestroy");
+    boolean savedLoop = hasLoopTimeline();
+    if (savedLoop) saveCurrentVideoProgress();
+    stopSmoothLoop(false);
     if (comparison != null) comparison.close();
+    if (!savedLoop) saveCurrentVideoProgress();
     if (savedScenes != null) savedScenes.close();
     uiHandler.removeCallbacks(progressUpdater);
     uiHandler.removeCallbacks(loopUpdater);
-    saveCurrentVideoProgress();
     watchTimeTrackingActive = false;
     setPhonePacesetterHighRefresh(false);
     dismissPresentation();
@@ -779,7 +895,10 @@ public class MainActivity extends AppCompatActivity {
     player.removeListener(activePlayerListener);
     player.addListener(activePlayerListener);
     if (!comparingVideos()) {
-      player.setVideoFrameMetadataListener((pts, release, format, mediaFormat) -> lastVideoFrameTimeUs = pts);
+      player.setVideoFrameMetadataListener((pts, release, format, mediaFormat) -> {
+        lastVideoFrameTimeUs = pts;
+        lastVideoOutputFormat = mediaFormat;
+      });
     }
   }
 
@@ -838,11 +957,11 @@ public class MainActivity extends AppCompatActivity {
         openVideoLauncher.launch(new String[]{"video/*"});
       } else if (player.getPlayWhenReady()) {
         AppLog.i(TAG, () -> "Pause requested: " + currentVideoTitleForLog()
-            + ", positionMs=" + Math.max(0L, player.getCurrentPosition()));
+            + ", positionMs=" + Math.max(0L, playbackPositionMs()));
         player.pause();
       } else {
         AppLog.i(TAG, () -> "Play requested: " + currentVideoTitleForLog()
-            + ", positionMs=" + Math.max(0L, player.getCurrentPosition()));
+            + ", positionMs=" + Math.max(0L, playbackPositionMs()));
         player.play();
       }
       updatePlaybackUi();
@@ -854,6 +973,22 @@ public class MainActivity extends AppCompatActivity {
     binding.forwardButton.setOnClickListener(v -> {
       AppLog.d(TAG, "Forward requested");
       seekRelative(SKIP_MS);
+    });
+    // Reserve GPU storage during the press. The click still owns A,
+    // including accessibility clicks, and long-press retains its clear action.
+    binding.abLoopAButton.setOnTouchListener((view, event) -> {
+      int action = event.getActionMasked();
+      if (action == android.view.MotionEvent.ACTION_DOWN) {
+        reserveLoopMarker();
+      } else if (action == android.view.MotionEvent.ACTION_CANCEL
+          || action == android.view.MotionEvent.ACTION_UP) {
+        GpuLoopCache pressed = loopMarker;
+        view.postDelayed(() -> {
+          if (pressed != null && pressed == loopMarker && markerStartMs == C.TIME_UNSET)
+            discardLoopMarker();
+        }, 500L);
+      }
+      return false;
     });
     binding.abLoopAButton.setOnClickListener(v -> setLoopStartToCurrentPosition());
     binding.abLoopAButton.setOnLongClickListener(v -> {
@@ -1143,6 +1278,7 @@ public class MainActivity extends AppCompatActivity {
 
     // Hide the suspended local session from all remote-mode UI/state paths. The ExoPlayer
     // item itself intentionally stays loaded and paused.
+    stopSmoothLoop(true);
     currentVideo = null;
     currentVideoFromServer = false;
     currentServerVideo = null;
@@ -1525,7 +1661,11 @@ public class MainActivity extends AppCompatActivity {
         + ", maxBufferMs=" + maxBufferMs
         + ", backBufferMs=" + backBufferMs);
     DefaultLoadControl loadControl;
-    if (timeGatedAcceleratedServer) {
+    if (isContinuousLoop()) {
+      loadControl = activeLoopBuffer == null
+          ? LoopStartBuffer.newLoadControl(estimatedBitrateBps(currentVideo), smoothLoopEndMs - smoothLoopStartMs, playbackSpeed)
+          : activeLoopBuffer.buffers();
+    } else if (timeGatedAcceleratedServer) {
       loadControl = new TimeGatedLoadControl(
           resolvedMinBufferMs,
           maxBufferMs,
@@ -1540,7 +1680,8 @@ public class MainActivity extends AppCompatActivity {
               maxBufferMs,
               PLAYER_BUFFER_FOR_PLAYBACK_MS,
               PLAYER_BUFFER_FOR_REBUFFER_MS)
-          .setBackBuffer(backBufferMs, !constrainedBuffers && !(acceleratedDecode && serverPlayback))
+          .setBackBuffer(backBufferMs,
+              !constrainedBuffers && !(acceleratedDecode && serverPlayback))
           .setPrioritizeTimeOverSizeThresholds(!constrainedBuffers && !(acceleratedDecode && serverPlayback));
       if (constrainedBuffers) {
         loadControlBuilder.setTargetBufferBytes(PLAYER_CONSTRAINED_TARGET_BUFFER_BYTES);
@@ -1549,17 +1690,16 @@ public class MainActivity extends AppCompatActivity {
       }
       loadControl = loadControlBuilder.build();
     }
-    return new ExoPlayer.Builder(
-        this,
-        new HevcPlaybackRenderersFactory(
-            this, playbackSurfaces[slot / 2], acceleratedDecode))
+    ExoPlayer.Builder builder = new ExoPlayer.Builder(this,
+        new HevcPlaybackRenderersFactory(this, playbackSurfaces[slot / 2], acceleratedDecode))
         .setLoadControl(loadControl)
         .setPriority(C.PRIORITY_PLAYBACK)
         .setPriorityTaskManager(playbackPriorityTaskManager)
         .setSeekParameters(SeekParameters.CLOSEST_SYNC)
         .setMediaSourceFactory(new DefaultMediaSourceFactory(this)
-        .setDataSourceFactory(createDataSourceFactory(serverDataSourceMode)))
-        .build();
+            .setDataSourceFactory(createDataSourceFactory(serverDataSourceMode)));
+    if (activeLoopBuffer != null) activeLoopBuffer.configure(builder);
+    return builder.build();
   }
 
 
@@ -1596,6 +1736,9 @@ public class MainActivity extends AppCompatActivity {
   }
 
   private void playVideo(RecentVideo video) {
+    // The old loop is being replaced, not resumed. Restoring its ordinary
+    // source before opening the next item would cause an extra decoder startup.
+    stopSmoothLoop(false);
     playbackSpeed = loadPlaybackSpeed(video);
     AppLog.i(TAG, () -> "Starting playback: title=" + video.title
         + ", uri=" + video.uri
@@ -1614,16 +1757,26 @@ public class MainActivity extends AppCompatActivity {
     resetPresentedFrameCadence();
     resetLoop();
     binding.currentVideoTitle.setText(video.title);
-    preparePlayerForVideoPlayback(video);
     lastVideoFrameTimeUs = C.TIME_UNSET;
-    player.setMediaItem(MediaItem.fromUri(video.uri), Math.max(0L, video.lastPositionMs));
-    player.prepare();
-    player.setPlaybackSpeed(playbackSpeed);
-    player.play();
+    lastVideoOutputFormat = null;
+    boolean startedContinuousLoop = false;
     if (currentVideoFromServer && currentServerVideo != null) {
       loopStartMs = currentServerVideo.loopStartMs;
       loopEndMs = currentServerVideo.loopEndMs;
-      onLoopPointsChanged();
+      startedContinuousLoop =
+          startContinuousLoop(video.lastPositionMs, true, video.durationMs);
+    }
+    if (!startedContinuousLoop) {
+      preparePlayerForVideoPlayback(video);
+      player.setMediaItem(MediaItem.fromUri(video.uri), Math.max(0L, video.lastPositionMs));
+      player.prepare();
+      player.setPlaybackSpeed(playbackSpeed);
+      player.play();
+      if (currentVideoFromServer && currentServerVideo != null) {
+        loopStartMs = currentServerVideo.loopStartMs;
+        loopEndMs = currentServerVideo.loopEndMs;
+        onLoopPointsChanged();
+      }
     }
     headTracker.startViewingSession();
     updatePlaybackUi();
@@ -1695,7 +1848,7 @@ public class MainActivity extends AppCompatActivity {
     currentServerVideo = source.copy();
     currentVideoFromServer = true;
     currentVideo = new RecentVideo(source.uri, source.displayTitle(), source.size,
-        player.getCurrentPosition(), source.watchedTimeMs, source.durationMs, projectionMode);
+        playbackPositionMs(), source.watchedTimeMs, source.durationMs, projectionMode);
     playbackMessage = "";
     configurePlayer();
     if (presentation != null) presentation.setActiveVideoSurfaceIndex(slot);
@@ -1703,6 +1856,7 @@ public class MainActivity extends AppCompatActivity {
   }
 
   private void preparePlayerForVideoPlayback(RecentVideo video) {
+    stopSmoothLoop(false);
     releaseThumbnailMemoryForPlayback();
     boolean constrainedBuffers = shouldConstrainPlayerBuffers(video);
     boolean acceleratedDecode = playbackSpeed > 1.05f;
@@ -2029,7 +2183,7 @@ public class MainActivity extends AppCompatActivity {
       return;
     }
     long duration = getKnownDuration();
-    long target = Math.max(0L, player.getCurrentPosition() + deltaMs);
+    long target = Math.max(0L, playbackPositionMs() + deltaMs);
     if (duration > 0) {
       target = Math.min(duration, target);
     }
@@ -2057,7 +2211,7 @@ public class MainActivity extends AppCompatActivity {
         + ", current=" + currentVideoTitleForLog());
     updateWatchTimeTracking();
     player.setSeekParameters(comparingVideos() ? SeekParameters.EXACT : SeekParameters.CLOSEST_SYNC);
-    if (comparingVideos()) comparison.seekTo(positionMs); else player.seekTo(positionMs);
+    if (comparingVideos()) comparison.seekTo(positionMs); else seekPlaybackTo(positionMs);
     resetWatchTimeTrackingAnchor();
     if (isLoopActive()) {
       clearLoopBoundaryMessage();
@@ -2070,6 +2224,7 @@ public class MainActivity extends AppCompatActivity {
   }
 
   private void performLoopRestart() {
+    if (changingLoopSource || smoothLoopSource != null) return;
     if (!isLoopActive() || player == null || loopRestartPending) {
       AppLog.d(TAG, () -> "Loop restart skipped: loopActive=" + isLoopActive()
           + ", playerPresent=" + (player != null)
@@ -2084,7 +2239,7 @@ public class MainActivity extends AppCompatActivity {
     clearLoopBoundaryMessage();
     // A nearby keyframe before A would immediately trigger another restart, even while paused.
     player.setSeekParameters(SeekParameters.EXACT);
-    if (comparingVideos()) comparison.seekTo(loopStartMs); else player.seekTo(loopStartMs);
+    if (comparingVideos()) comparison.seekTo(loopStartMs); else seekPlaybackTo(loopStartMs);
     resetWatchTimeTrackingAnchor();
     final int generation = loopBoundaryGeneration;
     uiHandler.post(() -> {
@@ -2104,6 +2259,9 @@ public class MainActivity extends AppCompatActivity {
   }
 
   private void scheduleLoopBoundaryMessage() {
+    if (changingLoopSource) return;
+    ensureSmoothLoop();
+    if (smoothLoopSource != null) return;
     if (comparingVideos() && comparison.preparing()) return;
     if (loopRestartPending || !isLoopActive() || player == null || player.getCurrentMediaItem() == null) {
       AppLog.v(TAG, () -> "Loop boundary message not scheduled: pending=" + loopRestartPending
@@ -2113,11 +2271,14 @@ public class MainActivity extends AppCompatActivity {
       return;
     }
     clearLoopBoundaryMessage();
-    long positionMs = Math.max(0L, player.getCurrentPosition());
+    long positionMs = Math.max(0L, playbackPositionMs());
     if (positionMs < loopStartMs || positionMs >= loopEndMs) {
       AppLog.d(TAG, () -> "Loop boundary already passed; posting restart: positionMs=" + positionMs
           + ", endMs=" + loopEndMs);
-      uiHandler.post(this::performLoopRestart);
+      final int generation = loopBoundaryGeneration;
+      uiHandler.post(() -> {
+        if (generation == loopBoundaryGeneration) performLoopRestart();
+      });
       return;
     }
     final int generation = ++loopBoundaryGeneration;
@@ -2144,6 +2305,545 @@ public class MainActivity extends AppCompatActivity {
       AppLog.d(TAG, () -> "Clearing loop boundary message: generation=" + loopBoundaryGeneration);
       loopBoundaryMessage.cancel();
       loopBoundaryMessage = null;
+    }
+  }
+
+  private long playbackPositionMs() {
+    if (player == null) return 0L;
+    long position = Math.max(0L, player.getCurrentPosition());
+    if (continuationSource != null && heldAtB != null) {
+      // The boundary callback arrives on the UI looper. Never report a
+      // wrapped position while the original player is taking over.
+      return smoothLoopEndMs + Math.min(0L, position - heldExitMs);
+    }
+    if (continuationSource != null) return continuationSource.mediaPositionMs(position);
+    return smoothLoopSource == null ? position
+        : smoothLoopStartMs + position % (smoothLoopEndMs - smoothLoopStartMs);
+  }
+
+  private void seekPlaybackTo(long absolutePositionMs) {
+    long positionMs = absolutePositionMs;
+    interruptOpening();
+    if (continuationSource != null) {
+      // An explicit seek may address any part of the original file, including
+      // before A. Restore the ordinary timeline directly at the requested time.
+      boolean playing = player.getPlayWhenReady();
+      Uri uri = smoothLoopUri;
+      stopSmoothLoop(false);
+      restoreOrdinaryPlayback(uri, absolutePositionMs, playing);
+      return;
+    }
+    if (smoothLoopSource != null) {
+      positionMs = absolutePositionMs < smoothLoopStartMs || absolutePositionMs >= smoothLoopEndMs
+          ? 0L : absolutePositionMs - smoothLoopStartMs;
+      // Keep codec timestamps monotonic for backward seeks within this range.
+      long length = smoothLoopEndMs - smoothLoopStartMs;
+      long current = Math.max(0L, player.getCurrentPosition());
+      positionMs += current / length * length;
+      if (positionMs < current) positionMs += length;
+      lastLoopProgressMs = SystemClock.elapsedRealtime();
+    }
+    player.seekTo(positionMs);
+  }
+
+  private void fallBackToExactLoop() {
+    stopSmoothLoop(true);
+    smoothLoopStatus = "Smooth loop unavailable";
+    scheduleLoopBoundaryMessage();
+    scheduleLoopUpdates();
+    updatePlaybackUi();
+  }
+
+  private void ensureSmoothLoop() {
+    if (!activityStarted || changingLoopSource || !isLoopActive() || isContinuousLoop()
+        || !smoothLoopStatus.isEmpty() || player == null
+        || player.getPlaybackState() != Player.STATE_READY) return;
+    startContinuousLoop(playbackPositionMs(), player.getPlayWhenReady(), getKnownDuration());
+  }
+
+  private void reserveLoopMarker() {
+    if (player == null || !player.isPlaying() || isContinuousLoop() || loopPaused
+        || !supportsContinuousLoop()) return;
+    discardLoopMarker();
+    loopMarker = GpuLoopCache.createMarker(this, activeVideoSurfaceIndex, player.getVideoFormat(), playbackSpeed);
+    if (loopMarker != null) presentation.setLoopMarker(loopMarker);
+  }
+
+  private void interruptOpening() {
+    if (loopMarker == null || loopMarker.loopingRecording()) return;
+    // Keep pictures already captured at A when the user seeks to choose B.
+    // Once replay has started, pause and seek always control the live player.
+    if (!loopMarker.replay && markerStartMs == loopStartMs && loopMarker.frameCount >= 2)
+      loopMarker.sealMarker();
+    else discardLoopMarker();
+  }
+
+  private void discardLoopMarker() {
+    if (loopMarker != null) {
+      loopMarker.cancelMarker();
+      if (presentation != null) presentation.setLoopMarker(null);
+    }
+    loopMarker = null;
+    markerStartMs = C.TIME_UNSET;
+  }
+
+  private void releaseOpeningPlayer() {
+    if (openingPlayer == null) return;
+    ExoPlayer previous = openingPlayer;
+    openingPlayer = null;
+    openingSource = null;
+    previous.release();
+    openingSurfaces.setContinuousLoop(null);
+    openingSurfaces.setScheduledMode(false);
+    openingSurfaces.setFrameLatchWakeup(null);
+    if (openingSurfaces == playbackSurfaces[openingSlot / 2])
+      videoSurfaceAttachedSurfaces[openingSlot] = null;
+    openingSurfaces = null;
+  }
+
+  private void discardLoopOpening() {
+    releaseOpeningPlayer();
+    if (pendingLoopBuffer != null) pendingLoopBuffer.close();
+    pendingLoopBuffer = null;
+    discardLoopMarker();
+  }
+
+  private void bufferLoopOpening() {
+    if (player == null || currentVideo == null || loopStartMs < 0 || isLoopReady()
+        || loopPaused || !activityStarted || !supportsContinuousLoop()
+        || (loopMarker == null && GpuLoopCache.passiveMemoryBudget(this) < 128L * 1024 * 1024)) return;
+    int mode = currentVideoFromServer ? PLAYER_SERVER_SOURCE_RETAINED_HTTP : PLAYER_SERVER_SOURCE_DEFAULT;
+    try {
+      pendingLoopBuffer = new LoopStartBuffer(this,
+          new androidx.media3.exoplayer.source.ProgressiveMediaSource.Factory(createDataSourceFactory(mode)),
+          currentVideo.uri, loopStartMs, playbackSpeed > 1.05f);
+      LoopStartBuffer pending = pendingLoopBuffer;
+      uiHandler.postDelayed(() -> warmLoopOpening(pending), 370L);
+    } catch (RuntimeException error) {
+      AppLog.w(TAG, "Could not retain samples at A", error);
+    }
+  }
+
+  private void warmLoopOpening(LoopStartBuffer pending) {
+    if (openingPlayer != null || pendingLoopBuffer != pending || !supportsContinuousLoop() || player == null
+        || !pending.matches(currentVideo.uri, loopStartMs) || isLoopReady() || loopPaused
+        || !player.isPlaying() || playbackPositionMs() - loopStartMs < 250L) return;
+    Format format = player.getVideoFormat();
+    if (format == null || format.cryptoType != C.CRYPTO_TYPE_NONE) return;
+    // With A already recorded, keep the current decoder available at B.
+    // Even a small picture can require several seconds of seek preroll.
+    boolean deferVideo = (long) format.width * format.height >= 24_000_000L
+        || (loopMarker != null && playbackSpeed <= 1.05f
+            && ("video/hevc".equals(format.sampleMimeType) || "video/avc".equals(format.sampleMimeType)));
+    openingSlot = deferVideo ? activeVideoSurfaceIndex : (activeVideoSurfaceIndex == 0 ? 2 : 0);
+    if (videoSurfaces[openingSlot] == null || videoSurfaces[openingSlot + 1] == null) return;
+    // Warm up the audio and sample queues only. The video format
+    // stays behind the gate until the outgoing decoder returns its resources.
+    if ((deferVideo && (loopMarker == null || loopMarker.frameCount < 2))
+        || (!deferVideo && GpuLoopCache.passiveMemoryBudget(this) < 192L * 1024 * 1024)) return;
+    try {
+      openingAccelerated = playbackSpeed > 1.05f;
+      boolean seekLiveIdr = deferVideo && "video/hevc".equals(format.sampleMimeType)
+          && (openingAccelerated || Math.max(format.averageBitrate, format.peakBitrate) > 160_000_000);
+      openingSource = ProgressiveLoopSource.opening(
+          pending.source(), loopStartMs, deferVideo, useReferencePrefix(), seekLiveIdr);
+      // With the video track gated we can reuse the active surfaces.
+      // Keep scheduler state private until the outgoing codec has stopped.
+      openingSurfaces = deferVideo ? new HevcPlaybackRenderersFactory.Surfaces()
+          : playbackSurfaces[openingSlot / 2];
+      if (deferVideo) {
+        openingSurfaces.set(0, videoSurfaces[openingSlot]);
+        openingSurfaces.set(1, videoSurfaces[openingSlot + 1]);
+      }
+      openingSurfaces.setContinuousLoop(openingSource);
+      ExoPlayer.Builder builder = new ExoPlayer.Builder(this,
+          new HevcPlaybackRenderersFactory(this, openingSurfaces, openingAccelerated))
+          .setLoadControl(pending.buffers()).setSeekParameters(SeekParameters.EXACT);
+      pending.configure(builder);
+      openingPlayer = builder.build();
+      ExoPlayer warming = openingPlayer;
+      selectLoopTracks(warming);
+      warming.addListener(new Player.Listener() {
+        @Override public void onPlayerError(PlaybackException error) {
+          if (openingPlayer != warming) return;
+          AppLog.w(TAG, "Opening decoder unavailable", error);
+          uiHandler.post(() -> {
+            if (openingPlayer == warming) {
+              releaseOpeningPlayer();
+              pending.close();
+              if (pendingLoopBuffer == pending) pendingLoopBuffer = null;
+            }
+          });
+        }
+      });
+      if (deferVideo) warming.setVideoSurface(videoSurfaces[openingSlot]);
+      else attachSlotSurface(warming, openingSlot);
+      warming.setVolume(0);
+      warming.setMediaSource(openingSource, 0L);
+      warming.setPlaybackSpeed(playbackSpeed);
+      warming.prepare();
+      AppLog.i(TAG, "Priming AB opening");
+    } catch (RuntimeException error) {
+      AppLog.w(TAG, "Opening decoder unavailable", error);
+      discardLoopOpening();
+      if (openingSurfaces != null) {
+        openingSurfaces.setContinuousLoop(null);
+        openingSurfaces = null;
+      }
+    }
+  }
+
+  // The VR renderer has no subtitle output. Keep sparse subtitle cues
+  // out of the continuous source, whose tracks must advance at A and B.
+  private static void selectLoopTracks(ExoPlayer looping) {
+    looping.setTrackSelectionParameters(looping.getTrackSelectionParameters().buildUpon()
+        .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build());
+  }
+
+  private void installLoopCache(ProgressiveLoopSource source, int loopSlot,
+      HevcPlaybackRenderersFactory.Surfaces surfaces, long start, long end) {
+    final VrPlayerPresentation loopPresentation = presentation;
+    final long lengthMs = end - start;
+    surfaces.setContinuousCacheFactory(format -> {
+      GpuLoopCache cache =
+          lengthMs <= 1000 || (lengthMs <= 4000 && "video/avc".equals(format.sampleMimeType))
+              ? GpuLoopCache.createFullLoop(
+                  MainActivity.this, loopSlot, format, source)
+              : GpuLoopCache.createRetainedPrefix(
+                  MainActivity.this, loopSlot, format, source);
+      if (cache != null) {
+        uiHandler.post(() -> {
+          if (smoothLoopSource == source && presentation == loopPresentation) {
+            loopPresentation.setLoopCache(cache);
+          } else {
+            cache.discardUnattached();
+          }
+        });
+      }
+      return cache;
+    });
+  }
+
+  private boolean useWarmOpening(long start, long end, boolean playing, long durationMs, int mode) {
+    if (openingPlayer == null) return false;
+    if (pendingLoopBuffer == null || !pendingLoopBuffer.matches(currentVideo.uri, start)
+        || end - start < ProgressiveLoopSource.MIN_WARM_RANGE_MS
+        || openingAccelerated != (playbackSpeed > 1.05f)
+        || openingSource.usesReferencePrefix() != useReferencePrefix()
+        || openingPlayer.getPlayerError() != null || isContinuousLoop()) {
+      releaseOpeningPlayer();
+      return false;
+    }
+    int previousSlot = activeVideoSurfaceIndex;
+    ExoPlayer previous = player;
+    LoopStartBuffer previousBuffer = activeLoopBuffer;
+    if (continuationSource != null) {
+      uiHandler.removeCallbacks(monitorLoopPlayback);
+      presentation.setLoopCache(null);
+      continuationSource = null;
+    }
+    ProgressiveLoopSource source = openingSource;
+    HevcPlaybackRenderersFactory.Surfaces incoming = openingSurfaces;
+    openingSurfaces = null;
+    if (loopMarker != null) source.attachOpening(loopMarker);
+    boolean hold = previousSlot == openingSlot && previousBuffer == null
+        && !openingAccelerated && previous.getAudioFormat() != null
+        && Math.abs(previous.getCurrentPosition() - end) < 100
+        && source.holdAtB(end - start);
+    if (hold) {
+      heldAtB = previous;
+      heldSourceMode = playerServerDataSourceMode;
+    }
+    previous.removeListener(activePlayerListener);
+    previous.pause();
+    player = openingPlayer;
+    openingPlayer = null;
+    openingSource = null;
+    activeLoopBuffer = pendingLoopBuffer;
+    pendingLoopBuffer = null;
+    activeVideoSurfaceIndex = openingSlot;
+    smoothLoopSource = source;
+    smoothLoopStartMs = start;
+    smoothLoopEndMs = end;
+    smoothLoopUri = currentVideo.uri;
+    smoothLoopFullDurationMs = durationMs;
+    smoothLoopStatus = "";
+    playerUsesAcceleratedDecode = openingAccelerated;
+    playerServerDataSourceMode = mode;
+    try {
+      boolean ready = player.getPlaybackState() == Player.STATE_READY;
+      releaseThumbnailMemoryForPlayback();
+      installLoopCache(source, openingSlot, incoming, start, end);
+      boolean accelerated = openingAccelerated;
+      new Handler(player.getPlaybackLooper()).post(() -> source.finishOpening(end - start, accelerated));
+      configurePlayer();
+      applyAudioMuted();
+      player.setPlaybackSpeed(playbackSpeed);
+      presentation.setActiveVideoSurfaceIndex(openingSlot);
+      player.setPlayWhenReady(playing);
+      resetWatchTimeTracking();
+      lastLoopOutputUs = Long.MIN_VALUE;
+      lastLoopProgressMs = SystemClock.elapsedRealtime();
+      uiHandler.postDelayed(monitorLoopPlayback, 500L);
+      AppLog.i(TAG, "AB opening switched, ready=" + ready);
+    } finally {
+      if (!hold) try {
+        previous.release();
+      } finally {
+        if (previousBuffer != null) previousBuffer.close();
+        HevcPlaybackRenderersFactory.Surfaces outgoing = playbackSurfaces[previousSlot / 2];
+        outgoing.setContinuousLoop(null);
+        outgoing.setScheduledMode(false);
+        outgoing.setFrameLatchWakeup(null);
+        if (previousSlot == openingSlot) {
+          HevcPlaybackRenderersFactory.Surfaces[] next = playbackSurfaces.clone();
+          next[openingSlot / 2] = incoming;
+          playbackSurfaces = next;
+        } else {
+          videoSurfaceAttachedSurfaces[previousSlot] = null;
+        }
+        source.allowVideo();
+      }
+    }
+    return true;
+  }
+
+  private void stopSmoothLoop(boolean restoreSource) {
+    discardLoopOpening();
+    if (hasLoopTimeline()) stopContinuousLoop(restoreSource);
+    smoothLoopStatus = "";
+  }
+
+  private boolean isContinuousLoop() {
+    return smoothLoopSource != null;
+  }
+
+  private boolean supportsContinuousLoop() {
+    return projectionMode != Vr180Renderer.PROJECTION_FLAT_STEREO
+        && currentVideo != null && !comparingVideos() && !windowsRemoteEnabled
+        && presentation != null && videoSurfaces[activeVideoSurfaceIndex] != null
+        && videoSurfaces[activeVideoSurfaceIndex + 1] != null;
+  }
+
+  // Same cadence as ParallelHevcAdapter for extreme streams at high speed.
+  private boolean useReferencePrefix() {
+    return playbackSpeed >= 1.45f && currentVideo != null
+        && estimatedBitrateBps(currentVideo) > 160_000_000L;
+  }
+
+  private boolean canStartContinuousLoop(long durationMs) {
+    return !changingLoopSource && supportsContinuousLoop() && isLoopActive()
+        && loopStartMs >= 0 && durationMs > 0 && loopEndMs <= durationMs;
+  }
+
+  /**
+   * Select the continuous source as the playback item itself. There is no clip
+   * extraction, transcoding, or separate preparation phase before playback.
+   * When a saved loop is known at open time, this is the only player startup.
+   */
+  private boolean startContinuousLoop(long positionMs, boolean playing, long durationMs) {
+    if (!canStartContinuousLoop(durationMs)) return false;
+    if (isContinuousLoop() && smoothLoopUri.equals(currentVideo.uri)
+        && smoothLoopStartMs == loopStartMs && smoothLoopEndMs == loopEndMs
+        && playerUsesAcceleratedDecode == (playbackSpeed > 1.05f)
+        && smoothLoopSource.usesReferencePrefix() == useReferencePrefix()) {
+      player.setPlaybackSpeed(playbackSpeed);
+      player.setPlayWhenReady(playing);
+      return true;
+    }
+    Uri uri = currentVideo.uri;
+    long start = loopStartMs;
+    long end = loopEndMs;
+    long relative = positionMs >= start && positionMs < end ? positionMs - start : 0L;
+    // Publish A before any player teardown, including a partially warmed
+    // player when B was tapped just below the minimum warm interval.
+    if (!playing || loopMarker == null || markerStartMs != start || relative != 0
+        || !loopMarker.beginHandoff(end - start, playbackSpeed)) discardLoopMarker();
+    // Both progressive queues retain their bytes in RAM. Avoid allocating the
+    // normal full-file prefetch arena separately for each loop traversal.
+    int dataSourceMode = currentVideoFromServer
+        ? PLAYER_SERVER_SOURCE_RETAINED_HTTP : PLAYER_SERVER_SOURCE_DEFAULT;
+    updateWatchTimeTracking();
+    changingLoopSource = true;
+    loopRestartPending = false;
+    clearLoopBoundaryMessage();
+    uiHandler.removeCallbacks(loopUpdater);
+    loopUpdatesScheduled = false;
+    try {
+      if (relative == 0 && useWarmOpening(start, end, playing, durationMs, dataSourceMode)) return true;
+      if (openingPlayer != null) discardLoopOpening();
+      releasePlayerForContinuousSource();
+      releaseThumbnailMemoryForPlayback();
+      // Budget retained samples only after the outgoing decoder and prefetch
+      // buffers have been released, not while both playback paths own RAM.
+      long available = GpuLoopCache.passiveMemoryBudget(this);
+      long bitrate = estimatedBitrateBps(currentVideo);
+      // Two 8K decoder queues already retain several seconds at high bitrate.
+      int intervalCacheBudget = playbackSpeed > 1.05f && bitrate >= 140_000_000L ? 0
+          : ProgressiveLoopSource.fullCacheBudgetBytes(end - start, bitrate, available);
+      AppLog.i(TAG, "AB interval RAM budget=" + intervalCacheBudget + " available=" + available);
+      if (relative == 0 && pendingLoopBuffer != null && pendingLoopBuffer.matches(uri, start)) {
+        activeLoopBuffer = pendingLoopBuffer;
+        pendingLoopBuffer = null;
+      } else if (pendingLoopBuffer != null) {
+        pendingLoopBuffer.close();
+        pendingLoopBuffer = null;
+      }
+      androidx.media3.exoplayer.source.MediaSource original = activeLoopBuffer != null
+          ? activeLoopBuffer.source()
+          : new androidx.media3.exoplayer.source.ProgressiveMediaSource.Factory(
+              createDataSourceFactory(dataSourceMode)).createMediaSource(MediaItem.fromUri(uri));
+      ProgressiveLoopSource source = new ProgressiveLoopSource(
+          original, start, end, intervalCacheBudget, useReferencePrefix());
+      smoothLoopSource = source;
+      smoothLoopUri = uri;
+      smoothLoopStartMs = start;
+      smoothLoopEndMs = end;
+      smoothLoopFullDurationMs = durationMs;
+      smoothLoopStatus = "";
+      playbackSurfaces[activeVideoSurfaceIndex / 2].setContinuousLoop(source);
+      installLoopCache(source, activeVideoSurfaceIndex,
+          playbackSurfaces[activeVideoSurfaceIndex / 2], start, end);
+      playerUsesConstrainedBuffers = shouldConstrainPlayerBuffers(currentVideo);
+      playerUsesServerDataSource = currentVideoFromServer;
+      playerUsesAcceleratedDecode = playbackSpeed > 1.05f;
+      playerServerDataSourceMode = dataSourceMode;
+      playerServerApiKey = getServerApiKey();
+      player = createPlayer(playerUsesConstrainedBuffers, activeVideoSurfaceIndex, dataSourceMode);
+      configurePlayer();
+      attachSlotSurface(player, activeVideoSurfaceIndex);
+      applyAudioMuted();
+      player.setSeekParameters(SeekParameters.EXACT);
+      if (loopMarker != null) source.attachOpening(loopMarker);
+      selectLoopTracks(player);
+      player.setMediaSource(source, relative);
+      player.setPlaybackSpeed(playbackSpeed);
+      player.prepare();
+      player.setPlayWhenReady(playing);
+      resetWatchTimeTracking();
+      lastLoopOutputUs = Long.MIN_VALUE;
+      lastLoopProgressMs = SystemClock.elapsedRealtime();
+      uiHandler.postDelayed(monitorLoopPlayback, 500L);
+      AppLog.i(TAG, "Selected continuous AB source: startMs=" + start + ", endMs=" + end);
+      return true;
+    } catch (RuntimeException error) {
+      AppLog.w(TAG, "Continuous AB source failed to start", error);
+      discardLoopOpening();
+      releasePlayerForContinuousSource();
+      clearContinuousLoopState();
+      restoreOrdinaryPlayback(uri, start + relative, playing);
+      smoothLoopStatus = "Smooth loop unavailable";
+      ExoPlayer restored = player;
+      uiHandler.post(() -> {
+        if (player == restored && isLoopActive()) {
+          scheduleLoopBoundaryMessage();
+          scheduleLoopUpdates();
+        }
+      });
+      // The requested position and playback state have already been restored.
+      // Letting the caller open the item again would immediately retry the failure.
+      return true;
+    } finally {
+      changingLoopSource = false;
+    }
+  }
+
+  private void releaseHeldPlayer() {
+    if (heldAtB == null) return;
+    ExoPlayer held = heldAtB;
+    heldAtB = null;
+    held.release();
+    videoSurfaceAttachedSurfaces[activeVideoSurfaceIndex] = null;
+  }
+
+  private void resumeHeldPlayer(ExoPlayer looping) {
+    if (player != looping || heldAtB == null) return;
+    uiHandler.removeCallbacks(monitorLoopPlayback);
+    looping.removeListener(activePlayerListener);
+    boolean playing = looping.getPlayWhenReady();
+    looping.pause();
+    player = heldAtB;
+    heldAtB = null;
+    playerServerDataSourceMode = heldSourceMode;
+    continuationSource = null;
+    clearContinuousLoopState();
+    configurePlayer();
+    applyAudioMuted();
+    player.setPlaybackSpeed(playbackSpeed);
+    if (loopMarker != null) loopMarker.cancelMarker();
+    player.setPlayWhenReady(playing);
+    resetWatchTimeTracking();
+    LoopStartBuffer buffer = activeLoopBuffer;
+    activeLoopBuffer = null;
+    uiHandler.post(() -> {
+      looping.release();
+      if (buffer != null) buffer.close();
+    });
+  }
+
+  private void releasePlayerForContinuousSource() {
+    releaseHeldPlayer();
+    uiHandler.removeCallbacks(monitorLoopPlayback);
+    ExoPlayer outgoing = player;
+    player = null;
+    try {
+      if (outgoing != null) {
+        outgoing.removeListener(activePlayerListener);
+        // Release owns codec detachment. Clearing its surface first can force
+        // a costly codec reconfiguration immediately before destruction.
+        outgoing.release();
+      }
+    } finally {
+      if (activeLoopBuffer != null) {
+        activeLoopBuffer.close();
+        activeLoopBuffer = null;
+      }
+      // Do not change the shared timestamp interpretation until the outgoing
+      // renderer is released; it may still be draining old source buffers.
+      playbackSurfaces[activeVideoSurfaceIndex / 2].setContinuousLoop(null);
+      playbackSurfaces[activeVideoSurfaceIndex / 2].setScheduledMode(false);
+      if (hasLoopTimeline() && presentation != null) presentation.setLoopCache(null);
+      continuationSource = null;
+      videoSurfaceAttachedSurfaces[activeVideoSurfaceIndex] = null;
+    }
+  }
+
+  private void clearContinuousLoopState() {
+    smoothLoopSource = null;
+    smoothLoopUri = null;
+    smoothLoopStartMs = smoothLoopEndMs = C.TIME_UNSET;
+    smoothLoopFullDurationMs = 0;
+    smoothLoopStatus = "";
+  }
+
+  private void restoreOrdinaryPlayback(Uri uri, long position, boolean playing) {
+    preparePlayerForVideoPlayback(currentVideo);
+    player.setSeekParameters(SeekParameters.EXACT);
+    player.setMediaItem(MediaItem.fromUri(uri), position);
+    player.setPlaybackSpeed(playbackSpeed);
+    player.prepare();
+    player.setPlayWhenReady(playing);
+    resetWatchTimeTrackingAnchor();
+  }
+
+  private void stopContinuousLoop(boolean restoreSource) {
+    boolean playing = player != null && player.getPlayWhenReady();
+    long position = player == null ? Math.max(0L, smoothLoopStartMs) : playbackPositionMs();
+    Uri uri = smoothLoopUri;
+    boolean restore = restoreSource && currentVideo != null && uri != null
+        && uri.equals(currentVideo.uri);
+    boolean wasChanging = changingLoopSource;
+    changingLoopSource = true;
+    clearLoopBoundaryMessage();
+    updateWatchTimeTracking();
+    try {
+      releasePlayerForContinuousSource();
+      clearContinuousLoopState();
+      if (restore) {
+        restoreOrdinaryPlayback(uri, position, playing);
+      }
+    } finally {
+      changingLoopSource = wasChanging;
     }
   }
 
@@ -2211,13 +2911,13 @@ public class MainActivity extends AppCompatActivity {
     if (windowsRemoteEnabled) {
       return SavedScene.create(windowsRemoteState.positionMs, windowsRemoteState.loopStartMs, windowsRemoteState.loopEndMs);
     }
-    return player == null ? null : SavedScene.create(player.getCurrentPosition(), loopStartMs, loopEndMs);
+    return player == null ? null : SavedScene.create(playbackPositionMs(), loopStartMs, loopEndMs);
   }
 
   private SavedScene captureQuickLoop() {
     if (currentSceneTarget() == null || (!windowsRemoteEnabled && player == null)) return null;
     long start = windowsRemoteEnabled ? windowsRemoteState.loopStartMs : loopStartMs;
-    long end = windowsRemoteEnabled ? windowsRemoteState.positionMs : player.getCurrentPosition();
+    long end = windowsRemoteEnabled ? windowsRemoteState.positionMs : playbackPositionMs();
     if (start < 0 || end <= start) return null;
     return SavedScene.create(end, start, end);
   }
@@ -2265,13 +2965,27 @@ public class MainActivity extends AppCompatActivity {
     }
     if (player == null) { failure.accept("No video loaded"); return; }
     boolean playRequested = player.getPlayWhenReady();
+    if (scene.isLoop()) {
+      boolean sameSource = isContinuousLoop()
+          && smoothLoopStartMs == scene.startMs && smoothLoopEndMs == scene.endMs;
+      loopStartMs = scene.startMs;
+      loopEndMs = scene.endMs;
+      loopPaused = false;
+      if (startContinuousLoop(scene.startMs, playRequested, duration)) {
+        if (sameSource) seekPlaybackTo(scene.startMs);
+        persistCurrentServerLoopPoints();
+        updatePlaybackUi();
+        success.run();
+        return;
+      }
+    }
     resetLoop();
     loopStartMs = scene.isLoop() ? scene.startMs : C.TIME_UNSET;
     loopEndMs = scene.endMs;
     updateWatchTimeTracking();
     // A saved range must start at A, not a nearby keyframe before A.
     player.setSeekParameters(SeekParameters.EXACT);
-    player.seekTo(scene.startMs);
+    seekPlaybackTo(scene.startMs);
     player.setPlayWhenReady(playRequested);
     resetWatchTimeTrackingAnchor();
     persistCurrentServerLoopPoints();
@@ -2289,11 +3003,19 @@ public class MainActivity extends AppCompatActivity {
       return;
     }
 
-    loopStartMs = Math.max(0L, player.getCurrentPosition());
+    loopStartMs = Math.max(0L, playbackPositionMs());
+    // Keyboard and accessibility clicks need not have an ACTION_DOWN.
+    if (!isLoopReady() && loopMarker == null) reserveLoopMarker();
+    if (!isLoopReady() && loopMarker != null && markerStartMs == C.TIME_UNSET
+        && presentation != null && player.getVideoFormat() != null) {
+      markerStartMs = loopStartMs;
+      presentation.captureLoopMarker(loopMarker, player.getVideoFormat(), lastVideoOutputFormat);
+    }
     AppLog.i(TAG, () -> "Loop start set: startMs=" + loopStartMs
         + ", endMs=" + loopEndMs
         + ", current=" + currentVideoTitleForLog());
     onLoopPointsChanged();
+    if (!isLoopReady()) bufferLoopOpening();
     updateLoopControls();
     persistCurrentServerLoopPoints();
   }
@@ -2307,7 +3029,7 @@ public class MainActivity extends AppCompatActivity {
       return;
     }
 
-    loopEndMs = Math.max(0L, player.getCurrentPosition());
+    loopEndMs = Math.max(0L, playbackPositionMs());
     AppLog.i(TAG, () -> "Loop end set: startMs=" + loopStartMs
         + ", endMs=" + loopEndMs
         + ", current=" + currentVideoTitleForLog());
@@ -2317,6 +3039,26 @@ public class MainActivity extends AppCompatActivity {
   }
 
   private void onLoopPointsChanged() {
+    if (player != null && isLoopActive()
+        && (isContinuousLoop() || pendingLoopBuffer != null
+            || player.getPlaybackState() == Player.STATE_READY
+            || player.getPlaybackState() == Player.STATE_ENDED)
+        && startContinuousLoop(playbackPositionMs(), true, getKnownDuration())) {
+      updatePlaybackUi();
+      scheduleProgressUpdates();
+      return;
+    }
+    if (!isContinuousLoop() && !isLoopReady() && loopStartMs >= 0
+        && loopStartMs == markerStartMs) {
+      releaseOpeningPlayer();
+      if (pendingLoopBuffer != null) pendingLoopBuffer.close();
+      pendingLoopBuffer = null;
+      smoothLoopStatus = "";
+    } else if (!isLoopReady() && hasLoopTimeline()) {
+      exitLoopInPlace();
+    } else {
+      stopSmoothLoop(true);
+    }
     AppLog.d(TAG, () -> "Loop points changed: startMs=" + loopStartMs
         + ", endMs=" + loopEndMs
         + ", ready=" + isLoopReady()
@@ -2341,7 +3083,7 @@ public class MainActivity extends AppCompatActivity {
       return;
     }
     AppLog.i(TAG, () -> "Loop cleared: current=" + currentVideoTitleForLog());
-    resetLoop();
+    resetLoop(true);
     updateLoopControls();
     persistCurrentServerLoopPoints();
   }
@@ -2394,6 +3136,7 @@ public class MainActivity extends AppCompatActivity {
         + ", endMs=" + loopEndMs
         + ", current=" + currentVideoTitleForLog());
     if (loopPaused) {
+      stopSmoothLoop(true);
       loopRestartPending = false;
       clearLoopBoundaryMessage();
       uiHandler.removeCallbacks(loopUpdater);
@@ -2401,6 +3144,11 @@ public class MainActivity extends AppCompatActivity {
     } else {
       clearLoopBoundaryMessage();
       if (isLoopActive()) {
+        if (player != null
+            && startContinuousLoop(playbackPositionMs(), player.getPlayWhenReady(), getKnownDuration())) {
+          updateLoopControls();
+          return;
+        }
         enforceLoopBoundary();
         scheduleLoopBoundaryMessage();
         scheduleLoopUpdates();
@@ -2418,7 +3166,7 @@ public class MainActivity extends AppCompatActivity {
     if (player != null) {
       updateWatchTimeTracking();
       long duration = getKnownDuration();
-      long position = Math.max(0L, player.getCurrentPosition());
+      long position = Math.max(0L, playbackPositionMs());
       if (duration > 0L && duration - position < 2500L) {
         position = 0L;
       }
@@ -2437,12 +3185,53 @@ public class MainActivity extends AppCompatActivity {
   }
 
   private void resetLoop() {
+    resetLoop(false);
+  }
+
+  private void exitLoopInPlace() {
+    if (continuationSource != null) return;
+    if (!isContinuousLoop() || player == null || player.getPlaybackState() != Player.STATE_READY) {
+      stopSmoothLoop(true);
+      return;
+    }
+    ProgressiveLoopSource source = smoothLoopSource;
+    // Cached playback can advance without fresh decoder submissions. Give
+    // the resumed decoder its own stall interval starting at Clear.
+    lastLoopProgressMs = SystemClock.elapsedRealtime();
+    continuationSource = source;
+    smoothLoopSource = null;
+    long position = player.getCurrentPosition();
+    if (heldAtB != null) {
+      ExoPlayer looping = player;
+      long length = smoothLoopEndMs - smoothLoopStartMs;
+      heldExitMs = position + length - position % length;
+      if (loopMarker != null) loopMarker.stopReplayAt(heldExitMs * 1000L);
+      // Allow one playback-looper tick for delivery to the UI thread.
+      if (heldExitMs - position <= 10) resumeHeldPlayer(looping);
+      else looping.createMessage((type, payload) -> resumeHeldPlayer(looping))
+          .setLooper(Looper.getMainLooper()).setPosition(heldExitMs - 10).send();
+      return;
+    }
+    new Handler(player.getPlaybackLooper()).post(() -> {
+      try {
+        if (source.continuePastEnd(position)) return;
+      } catch (RuntimeException error) {
+        AppLog.w(TAG, "Could not continue AB timeline", error);
+      }
+      uiHandler.post(() -> {
+        if (continuationSource == source) stopSmoothLoop(true);
+      });
+    });
+  }
+
+  private void resetLoop(boolean continuePlayback) {
     AppLog.d(TAG, () -> "Resetting loop state: previousStartMs=" + loopStartMs
         + ", previousEndMs=" + loopEndMs);
     loopStartMs = C.TIME_UNSET;
     loopEndMs = C.TIME_UNSET;
     loopPaused = false;
     loopRestartPending = false;
+    if (continuePlayback) exitLoopInPlace(); else stopSmoothLoop(true);
     clearLoopBoundaryMessage();
     uiHandler.removeCallbacks(loopUpdater);
     loopUpdatesScheduled = false;
@@ -2601,6 +3390,7 @@ public class MainActivity extends AppCompatActivity {
       playbackSurfaces[Vr180Renderer.surfaceGroupForIndex(i)]
           .set(Vr180Renderer.surfaceLaneForIndex(i), null);
     }
+    stopSmoothLoop(true);
     updateKeepScreenOn();
   }
 
@@ -2787,7 +3577,7 @@ public class MainActivity extends AppCompatActivity {
     }
     updateWatchTimeTracking();
     long duration = getKnownDuration();
-    long position = currentVideo == null ? 0L : Math.max(0L, player.getCurrentPosition());
+    long position = currentVideo == null ? 0L : Math.max(0L, playbackPositionMs());
     updateAbLoopTimeline(duration);
     if (!isUserSeeking) {
       if (duration > 0) {
@@ -2804,10 +3594,11 @@ public class MainActivity extends AppCompatActivity {
     if (player == null || currentVideo == null) {
       return;
     }
-    enforceLoopBoundary(Math.max(0L, player.getCurrentPosition()));
+    enforceLoopBoundary(Math.max(0L, playbackPositionMs()));
   }
 
   private void enforceLoopBoundary(long positionMs) {
+    if (changingLoopSource || smoothLoopSource != null) return;
     if (comparingVideos() && comparison.preparing()) return;
     if (!loopRestartPending && isLoopActive()
         && (positionMs < loopStartMs || positionMs >= loopEndMs)) {
@@ -2831,6 +3622,7 @@ public class MainActivity extends AppCompatActivity {
   }
 
   private void scheduleLoopUpdates() {
+    if (changingLoopSource || smoothLoopSource != null) return;
     if (loopUpdatesScheduled || player == null || binding == null || currentVideo == null) {
       return;
     }
@@ -3022,7 +3814,7 @@ public class MainActivity extends AppCompatActivity {
     if (videoSize != null && videoSize.width > 0 && videoSize.height > 0) {
       state += String.format(Locale.US, " - %dx%d", videoSize.width, videoSize.height);
     }
-    return state;
+    return smoothLoopStatus.isEmpty() ? state : state + " - " + smoothLoopStatus;
   }
 
   private void renderRecentVideos() {
@@ -4006,7 +4798,7 @@ public class MainActivity extends AppCompatActivity {
     }
     updateWatchTimeTracking();
     long duration = getKnownDuration();
-    long position = Math.max(0L, player.getCurrentPosition());
+    long position = Math.max(0L, playbackPositionMs());
     if (duration > 0 && duration - position < 2500L) {
       position = 0L;
     }
@@ -4069,6 +4861,14 @@ public class MainActivity extends AppCompatActivity {
   }
 
   private void applyProjectionMode() {
+    if (projectionMode == Vr180Renderer.PROJECTION_FLAT_STEREO) {
+      discardLoopOpening();
+      if (hasLoopTimeline()) {
+        stopSmoothLoop(true);
+        scheduleLoopBoundaryMessage();
+        scheduleLoopUpdates();
+      }
+    }
     if (presentation != null) {
       AppLog.d(TAG, () -> "Applying projection mode: " + projectionModeName(projectionMode));
       presentation.setProjectionMode(projectionMode);
@@ -4138,9 +4938,14 @@ public class MainActivity extends AppCompatActivity {
         return;
       }
       boolean acceleratedDecode = playbackSpeed > 1.05f;
-      if (currentVideo != null && acceleratedDecode != playerUsesAcceleratedDecode) {
-        long positionMs = Math.max(0L, player.getCurrentPosition());
+      if (currentVideo != null && (acceleratedDecode != playerUsesAcceleratedDecode
+          || (isContinuousLoop() && smoothLoopSource.usesReferencePrefix() != useReferencePrefix()))) {
+        long positionMs = Math.max(0L, playbackPositionMs());
         boolean playWhenReady = player.getPlayWhenReady();
+        if (isContinuousLoop()
+            && startContinuousLoop(positionMs, playWhenReady, getKnownDuration())) {
+          return;
+        }
         clearLoopBoundaryMessage();
         preparePlayerForVideoPlayback(currentVideo);
         player.setMediaItem(MediaItem.fromUri(currentVideo.uri), positionMs);
@@ -4219,6 +5024,7 @@ public class MainActivity extends AppCompatActivity {
     if (player == null) {
       return 0L;
     }
+    if (hasLoopTimeline()) return smoothLoopFullDurationMs;
     long duration = player.getDuration();
     return duration == C.TIME_UNSET || duration < 0L ? 0L : duration;
   }
@@ -4265,7 +5071,7 @@ public class MainActivity extends AppCompatActivity {
       return;
     }
     long duration = getKnownDuration();
-    long position = Math.max(0L, player.getCurrentPosition());
+    long position = Math.max(0L, playbackPositionMs());
     if (duration > 0L && duration - position < 2500L) {
       position = 0L;
     }

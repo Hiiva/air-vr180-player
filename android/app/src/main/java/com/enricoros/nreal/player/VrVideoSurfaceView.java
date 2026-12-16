@@ -48,6 +48,21 @@ public final class VrVideoSurfaceView extends GLSurfaceView implements Vr180Rend
     queueEvent(() -> renderer.setActiveSurfaceIndex(surfaceIndex));
   }
 
+  public void setLoopCache(GpuLoopCache cache) {
+    if (!released) queueEvent(() -> renderer.setLoopCache(cache));
+    else if (cache != null) cache.discardUnattached();
+  }
+
+  public void setLoopMarker(GpuLoopCache marker) {
+    if (!released) queueEvent(() -> renderer.setLoopMarker(marker));
+    else if (marker != null) marker.discardUnattached();
+  }
+
+  public void captureLoopMarker(GpuLoopCache marker, androidx.media3.common.Format format,
+      android.media.MediaFormat output) {
+    if (!released) queueEvent(() -> renderer.captureLoopMarker(marker, format, output));
+  }
+
   public void setHeadRotationMatrix(float[] matrix) {
     renderer.setHeadRotationMatrix(matrix);
   }

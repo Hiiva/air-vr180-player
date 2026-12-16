@@ -30,6 +30,7 @@ public final class Vr180Renderer implements android.opengl.GLSurfaceView.Rendere
     default boolean isScheduledVideoModeActive(int surfaceGroup) { return false; }
 
     default long getNextScheduledTargetTimeNs(int surfaceGroup) { return Long.MIN_VALUE; }
+    default boolean isNextScheduledCaptureOnly(int surfaceGroup) { return false; }
 
     default void onVideoFramePresented(int surfaceIndex) {}
 
@@ -164,6 +165,36 @@ public final class Vr180Renderer implements android.opengl.GLSurfaceView.Rendere
 
   private RenderInvalidator invalidator;
   private int program = 0;
+  private int yuvProgram;
+  private int boundProgram;
+  private int lastCachedTexture;
+  private final boolean[] captureOnlyTexture = new boolean[VIDEO_SURFACE_COUNT];
+  private boolean reportedLiveFrameThisDraw;
+  private boolean latchedActiveFrame;
+  private GpuLoopCache loopCache;
+  private GpuLoopCache marker;
+
+  void setLoopMarker(GpuLoopCache next) {
+    if (marker == next) return;
+    if (marker != null) marker.release();
+    marker = next;
+  }
+
+  void captureLoopMarker(GpuLoopCache target, androidx.media3.common.Format format,
+      android.media.MediaFormat output) {
+    if (target == marker && newestVideoTimestampNs[activeSurfaceGroup] != Long.MIN_VALUE
+        && !captureOnlyTexture[activeSurfaceIndex]) {
+      target.captureMarker(activeSurfaceIndex, textureIds[activeSurfaceIndex],
+          videoTransforms[activeSurfaceIndex], format, output);
+    }
+  }
+
+  public void setLoopCache(GpuLoopCache cache) {
+    if (cache == loopCache) return;
+    if (loopCache != null) loopCache.release();
+    loopCache = cache;
+    lastCachedTexture = 0;
+  }
   private int aPosition = -1;
   private int uTexture = -1;
   private int uHeadRotation = -1;
@@ -278,6 +309,16 @@ public final class Vr180Renderer implements android.opengl.GLSurfaceView.Rendere
   @Override
   public void onSurfaceCreated(javax.microedition.khronos.opengles.GL10 gl, javax.microedition.khronos.egl.EGLConfig config) {
     AppLog.i(TAG, "GL surface created");
+    if (loopCache != null) {
+      loopCache.onContextLost();
+      loopCache = null;
+    }
+    if (marker != null) {
+      marker.onContextLost();
+      marker = null;
+    }
+    yuvProgram = boundProgram = lastCachedTexture = 0;
+    java.util.Arrays.fill(captureOnlyTexture, false);
     // Preserve queued buffers with synchronous swaps; absolute 90 Hz deadlines
     // and presentation timestamps keep the phone from driving excess renders.
     EGL14.eglSwapInterval(EGL14.eglGetCurrentDisplay(), 1);
@@ -332,6 +373,8 @@ public final class Vr180Renderer implements android.opengl.GLSurfaceView.Rendere
 
   @Override
   public void onDrawFrame(javax.microedition.khronos.opengles.GL10 gl) {
+    reportedLiveFrameThisDraw = false;
+    latchedActiveFrame = false;
     // Absolute deadlines avoid accumulated sleep drift. Skip an expired deadline
     // after a stall instead of producing a burst of stale head poses to catch up.
     final long intervalNs = 1_000_000_000L / 90;
@@ -379,11 +422,56 @@ public final class Vr180Renderer implements android.opengl.GLSurfaceView.Rendere
       updateAvailableVideoFramesStable();
     }
 
-    GLES20.glUseProgram(program);
+    int cachedTexture = loopCache == null ? 0 : loopCache.texture();
+    if (loopCache != null) loopCache.captureOpening(surfaceTextures, textureIds, videoTransforms);
+    if (marker != null && latchedActiveFrame && !captureOnlyTexture[activeSurfaceIndex]) {
+      marker.recordMarkerFrame(activeSurfaceIndex, textureIds[activeSurfaceIndex],
+          videoTransforms[activeSurfaceIndex]);
+    }
+    int markerTexture = marker == null ? 0 : marker.openingTexture(
+        latchedActiveFrame || cachedTexture != 0, cachedTexture != 0);
+    GpuLoopCache drawCache = markerTexture != 0 || loopCache == null ? marker : loopCache;
+    if (markerTexture != 0) cachedTexture = markerTexture;
+    if (cachedTexture == 0 && captureOnlyTexture[activeSurfaceIndex]) return;
+    if (drawCache != null && !drawCache.failed && yuvProgram == 0) {
+      try {
+        String vertex = "#version 300 es\n" + VERTEX_SHADER.replace("attribute", "in").replace("varying", "out");
+        String fragment = FRAGMENT_SHADER
+            .replace("#extension GL_OES_EGL_image_external : require", "#version 300 es\n#extension GL_EXT_YUV_target : require")
+            .replace("samplerExternalOES", "__samplerExternal2DY2YEXT")
+            .replace("varying", "in").replace("gl_FragColor", "outColor")
+            .replace("void main()", "out vec4 outColor;uniform mat3 uYuvMatrix;uniform vec3 uYuvBias;\nvoid main()")
+            .replace("texture2D(uTexture, transformedUv.xy)", "vec4(uYuvMatrix * (texture(uTexture, transformedUv.xy).xyz + uYuvBias), 1.0)");
+        yuvProgram = GpuLoopCache.program(vertex, fragment);
+      } catch (RuntimeException error) {
+        drawCache.error = error.toString();
+        drawCache.failed = true;
+        cachedTexture = 0;
+      }
+    }
+    int drawProgram = cachedTexture == 0 ? program : yuvProgram;
+    if (boundProgram != drawProgram) {
+      boundProgram = drawProgram;
+      aPosition = GLES20.glGetAttribLocation(drawProgram, "aPosition");
+      uTexture = GLES20.glGetUniformLocation(drawProgram, "uTexture");
+      uHeadRotation = GLES20.glGetUniformLocation(drawProgram, "uHeadRotation");
+      uVideoTransform = GLES20.glGetUniformLocation(drawProgram, "uVideoTransform");
+      uTanHalfFov = GLES20.glGetUniformLocation(drawProgram, "uTanHalfFov");
+      uViewOffset = GLES20.glGetUniformLocation(drawProgram, "uViewOffset");
+      uStereoOutput = GLES20.glGetUniformLocation(drawProgram, "uStereoOutput");
+      uProjectionMode = GLES20.glGetUniformLocation(drawProgram, "uProjectionMode");
+    }
+    GLES20.glUseProgram(drawProgram);
+    if (drawProgram == yuvProgram) {
+      GLES20.glUniformMatrix3fv(GLES20.glGetUniformLocation(drawProgram, "uYuvMatrix"), 1, false, drawCache.yuvMatrix(), 0);
+      GLES20.glUniform3fv(GLES20.glGetUniformLocation(drawProgram, "uYuvBias"), 1, drawCache.yuvBias(), 0);
+    }
     GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
-    GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, textureIds[activeSurfaceIndex]);
+    GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
+        cachedTexture == 0 ? textureIds[activeSurfaceIndex] : cachedTexture);
     GLES20.glUniform1i(uTexture, 0);
-    GLES20.glUniformMatrix4fv(uVideoTransform, 1, false, videoTransforms[activeSurfaceIndex], 0);
+    GLES20.glUniformMatrix4fv(uVideoTransform, 1, false,
+        cachedTexture == 0 ? videoTransforms[activeSurfaceIndex] : drawCache.transform(), 0);
 
     synchronized (orientationLock) {
       System.arraycopy(headRotationMatrix, 0, renderHeadRotationMatrix, 0, 9);
@@ -405,6 +493,14 @@ public final class Vr180Renderer implements android.opengl.GLSurfaceView.Rendere
     GLES20.glVertexAttribPointer(aPosition, 2, GLES20.GL_FLOAT, false, 0, vertexBuffer);
     GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
     GLES20.glDisableVertexAttribArray(aPosition);
+    // The first frame at A was latched while the cached tail was visible. Count the draw
+    // that actually makes it visible even if no new decoder frame arrived this refresh.
+    if (cachedTexture != lastCachedTexture && (cachedTexture != 0 || !reportedLiveFrameThisDraw)) {
+      int index = activeSurfaceIndex;
+      long latchNs = SystemClock.elapsedRealtimeNanos();
+      mainHandler.post(() -> surfaceCallback.onVideoFrameAvailable(index, latchNs));
+    }
+    lastCachedTexture = cachedTexture;
     long nowNs = System.nanoTime();
     if (renderStatsStartNs == 0) renderStatsStartNs = nowNs;
     renderStatsFrames++;
@@ -417,6 +513,11 @@ public final class Vr180Renderer implements android.opengl.GLSurfaceView.Rendere
   }
 
   public void release() {
+    setLoopMarker(null);
+    setLoopCache(null);
+    if (yuvProgram != 0) GLES20.glDeleteProgram(yuvProgram);
+    yuvProgram = 0;
+    boundProgram = 0;
     AppLog.i(TAG, "Releasing renderer GL resources");
     for (int i = 0; i < VIDEO_SURFACE_COUNT; i++) {
       Surface releasedSurface = surfaces[i];
@@ -470,19 +571,27 @@ public final class Vr180Renderer implements android.opengl.GLSurfaceView.Rendere
         continue;
       }
       surfaceTexture.updateTexImage();
+      captureOnlyTexture[i] = false;
       surfaceTexture.getTransformMatrix(videoTransforms[i]);
       long timestampNs = surfaceTexture.getTimestamp();
+      if (loopCache != null) loopCache.capture(i, textureIds[i], timestampNs,
+          videoTransforms[i]);
+      if (loopCache != null && loopCache.isRetainedPrefix()) surfaceCallback.onVideoFrameLatched(i);
       int group = surfaceGroupForIndex(i);
       if (timestampNs >= newestVideoTimestampNs[group]) {
         newestVideoTimestampNs[group] = timestampNs;
         newestSurfaceInGroup[group] = i;
         if (group == activeSurfaceGroup) {
           activeSurfaceIndex = i;
+          latchedActiveFrame = true;
         }
       }
       final int surfaceIndex = i;
       long latchedElapsedRealtimeNs = SystemClock.elapsedRealtimeNanos();
-      mainHandler.post(() -> surfaceCallback.onVideoFrameAvailable(surfaceIndex, latchedElapsedRealtimeNs));
+      if ((marker == null || !marker.replay) && (loopCache == null || !loopCache.isDisplaying())) {
+        if (group == activeSurfaceGroup) reportedLiveFrameThisDraw = true;
+        mainHandler.post(() -> surfaceCallback.onVideoFrameAvailable(surfaceIndex, latchedElapsedRealtimeNs));
+      }
     }
   }
 
@@ -536,13 +645,18 @@ public final class Vr180Renderer implements android.opengl.GLSurfaceView.Rendere
     surfaceTexture.updateTexImage();
     surfaceTexture.getTransformMatrix(videoTransforms[surfaceIndex]);
     long timestampNs = surfaceTexture.getTimestamp();
+    if (loopCache != null) loopCache.capture(surfaceIndex, textureIds[surfaceIndex], timestampNs,
+        videoTransforms[surfaceIndex]);
     int group = surfaceGroupForIndex(surfaceIndex);
+    boolean captureOnly = scheduled && surfaceCallback.isNextScheduledCaptureOnly(group);
+    captureOnlyTexture[surfaceIndex] = captureOnly;
 
-    if (scheduled || timestampNs >= newestVideoTimestampNs[group]) {
+    if (!captureOnly && (scheduled || timestampNs >= newestVideoTimestampNs[group])) {
       newestVideoTimestampNs[group] = timestampNs;
       newestSurfaceInGroup[group] = surfaceIndex;
       if (group == activeSurfaceGroup) {
         activeSurfaceIndex = surfaceIndex;
+        latchedActiveFrame = true;
       }
     }
 
@@ -554,7 +668,11 @@ public final class Vr180Renderer implements android.opengl.GLSurfaceView.Rendere
     // next frame, costing an entire 90 Hz refresh.
     surfaceCallback.onVideoFrameLatched(surfaceIndex);
     long latchedElapsedRealtimeNs = SystemClock.elapsedRealtimeNanos();
-    mainHandler.post(() -> surfaceCallback.onVideoFrameAvailable(surfaceIndex, latchedElapsedRealtimeNs));
+    if (!captureOnly && (marker == null || !marker.replay)
+        && (loopCache == null || !loopCache.isDisplaying())) {
+      if (group == activeSurfaceGroup) reportedLiveFrameThisDraw = true;
+      mainHandler.post(() -> surfaceCallback.onVideoFrameAvailable(surfaceIndex, latchedElapsedRealtimeNs));
+    }
   }
 
   private void requestRender() {
