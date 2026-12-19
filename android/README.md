@@ -6,11 +6,17 @@ The phone handles media playback and the UI, while the glasses are used as the
 external SBS display. The app also talks directly to the glasses over USB for
 display-mode control and IMU head tracking.
 
-<img src="../docs/Screenshot.png" alt="Air VR180 Player screenshot" width="420">
+[Build](#build) · [Local playback](#local-playback) · [Server playback](#server-playback) · [Windows remote](#windows-remote-mode)
+
+<p align="center">
+  <img src="../docs/android-playback.png" width="270" alt="Android playback controls with the timeline, A/B loop buttons and view adjustments">
+  <img src="../docs/android-projection.png" width="270" alt="Android projection menu with VR180, VR190, VR200 and flat 3D movie options">
+</p>
 
 ## Features
 
 - VR180 equirectangular, VR190 fisheye, and VR200 fisheye projection
+- Flat side-by-side movies with **3D movie (flat)**
 - Full-SBS output on the glasses external display
 - 3DoF head tracking with recentering
 - View scale, scene-center, and horizon adjustment
@@ -66,7 +72,13 @@ app/build/outputs/apk/debug/
 2. Open the app and grant the USB permission prompt.
 3. Tap `Select` and choose a local video.
 4. Tap `Recenter` after putting on the glasses.
-5. Select the correct projection mode and adjust view scale, scene center, or horizon if needed.
+5. Choose the projection that matches the video.
+
+| Video | Projection |
+| --- | --- |
+| 180° equirectangular panorama | **VR180 equirectangular** |
+| 190° or 200° fisheye recording | **VR190 fisheye** or **VR200 fisheye** |
+| Side-by-side movie filmed for a flat screen | **3D movie (flat)** |
 
 The app requests 3840x1080 full-SBS output at 90 Hz over USB. Availability depends
 on the connected display and Android device. Android must also expose the glasses
@@ -78,20 +90,24 @@ VR200 filename markers when a file is first added.
 
 ## Server playback
 
-The shared server itself is configured and run from the monorepo root. In the
-Android app, enter its URL and the same API key, for example:
-
-```text
-http://192.168.1.20:50050
-```
+[Start the shared server](../README.md#start-the-server) on the PC. Enter its
+LAN address and API key in the app, then tap **Server**. For example, use
+`http://192.168.1.20:50050` if the PC's address is `192.168.1.20`.
 
 Server videos are streamed to Android with byte-range requests. The Android
 library UI uses the server's thumbnails, metadata, played history, saved playback
 position, projection mode, and A/B loop state.
 
+To open a video in another player, press and hold its library entry and
+choose **Copy stream URL**. The URL contains your API key. Keep it private.
+
 ## Saved scenes
 
-Tap `Scenes` for the current video.
+For a quick save, tap **A** at the start of a clip, then hold **Scenes** at
+the end. The app saves the range and lets playback continue. To repeat a clip
+immediately, tap **A** and **B** instead. Tap **Clear** to stop repeating.
+
+Tap **Scenes** to save or restore a scene for the current video.
 
 - With a complete A/B range, saving creates a loop scene.
 - Without a complete A/B range, saving creates a position bookmark.
@@ -105,12 +121,11 @@ while Android is controlling Windows playback.
 
 ## Windows Remote mode
 
-Enable `Control Windows player` to use the Android app as the controller for the
-Windows player. In this mode Windows owns playback, the glasses USB connection,
-head tracking, and display output; Android polls Windows state and sends playback
-commands instead of driving the glasses locally.
+[Configure the Windows player](../windows/README.md#android-remote-control)
+and connect the glasses to the PC. Enable **Control Windows player** on the
+phone. Windows handles playback, head tracking and display output.
 
-The Windows player listens on port `57050` by default. Set `Windows remote URL`
+Windows remote control uses HTTP on port `57050` by default. Set `Windows remote URL`
 in the Android app explicitly, or leave it blank and the app will derive:
 
 ```text

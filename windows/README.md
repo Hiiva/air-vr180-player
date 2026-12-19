@@ -31,11 +31,11 @@ The glasses currently targeted by the HID code use vendor/product ID
 - `libmpv-2.dll` beside the executable or available on the normal Windows DLL search path
 - 7-Zip available as `7z` if using `scripts/get-libmpv.ps1`
 
-The optional shared server is in [`../server/`](../server/main.py).
+See [shared video library setup](../README.md#shared-video-library) to index a folder on this PC.
 
 ## Build and run
 
-From `windows/`:
+From `windows/`, build and launch the player in PowerShell.
 
 ```powershell
 .\scripts\get-libmpv.ps1 -Destination target\release
@@ -59,6 +59,10 @@ You can also pass a local path or HTTP/HTTPS media URL at startup:
 ```powershell
 .\target\release\air-windows-player.exe D:\Videos\VR180\clip.mp4
 ```
+
+For local playback, connect the glasses and drop a file onto the window.
+Press **G** to move playback to the glasses, then face forward and press
+**R** to recenter. Use **B** and **N** to cycle through the three VR projections.
 
 ## Controls
 
@@ -88,16 +92,17 @@ while the glasses are changing modes or reconnecting.
 
 ## Server library
 
-The shared server itself is configured and run from the monorepo root; see the
-root [README](../README.md). Configure the Windows player's connection to it with
-either environment variables:
+Follow the [server setup guide](../README.md#start-the-server), then configure
+the player before launch. Use the same API key as the server.
+
+Set these variables in the PowerShell window you use to launch the player.
 
 ```powershell
 $env:AIR_SERVER_URL = "http://127.0.0.1:50050"
 $env:AIR_API_KEY = "replace-with-a-private-value"
 ```
 
-or `server.json` beside the executable:
+Or save the settings in `server.json` beside the executable.
 
 ```json
 {
@@ -123,8 +128,10 @@ also select server videos by ID.
 
 ## Android remote control
 
-The Windows player starts a small HTTP control endpoint automatically. By default
-it listens on:
+Follow the [Android remote setup](../README.md#control-windows-from-android)
+to connect the phone to the player over a trusted network.
+
+The player starts the endpoint automatically at this address.
 
 ```text
 0.0.0.0:57050
